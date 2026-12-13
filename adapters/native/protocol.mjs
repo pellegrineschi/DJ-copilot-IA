@@ -2,6 +2,8 @@ import { isAbsolute, normalize } from 'node:path';
 
 export const NATIVE_PROTOCOL = 1;
 export const NATIVE_BUILD = 'copilot-2.5.6-observer-1';
+export const NATIVE_LOAD_BUILD = 'copilot-2.5.6-empty-load-1';
+export const NATIVE_LOAD_TRANSACTION = 'empty-deck-load-v1';
 export const NATIVE_LIMIT = 65536;
 export const NATIVE_AGE = 2000;
 export const NATIVE_BLOCK =
@@ -9,7 +11,13 @@ export const NATIVE_BLOCK =
 const number = (value, low, high) => Number.isFinite(value) && value >= low && value <= high;
 const text = (value, limit) =>
   typeof value === 'string' && value.length <= limit && !value.includes('\0');
-export function validateNativeState(message, session, previousSequence, now = Date.now()) {
+export function validateNativeState(
+  message,
+  session,
+  previousSequence,
+  now = Date.now(),
+  loading = false,
+) {
   if (
     !message ||
     message.type !== 'state' ||
@@ -23,6 +31,13 @@ export function validateNativeState(message, session, previousSequence, now = Da
     !Number.isSafeInteger(message.authorizedUntil) ||
     !Array.isArray(message.decks) ||
     message.decks.length !== 2
+  )
+    return false;
+  if (
+    loading &&
+    (![0, 1, 2].includes(message.loadAuthorizedDeck) ||
+      !Number.isSafeInteger(message.loadAuthorizedUntil) ||
+      message.loadAuthorizedUntil < 0)
   )
     return false;
   return message.decks.every(

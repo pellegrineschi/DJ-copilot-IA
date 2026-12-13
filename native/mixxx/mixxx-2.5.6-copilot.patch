@@ -1,0 +1,1047 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 95eb1c8..70243dd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1051,6 +1051,9 @@ add_library(mixxx-lib STATIC EXCLUDE_FROM_ALL
+   src/mixer/microphone.cpp
+   src/mixer/playerinfo.cpp
+   src/mixer/playermanager.cpp
++  src/copilot/bridge_server.cpp
++  src/copilot/copilot_bridge.cpp
++  src/copilot/copilot_candidate.cpp
+   src/mixer/previewdeck.cpp
+   src/mixer/sampler.cpp
+   src/mixer/samplerbank.cpp
+@@ -2165,6 +2168,7 @@ if(BUILD_TESTING)
+     #src/test/effectchainslottest.cpp
+     src/test/enginebufferscalelineartest.cpp
+     src/test/enginebuffertest.cpp
++    src/copilot/mixxx_copilot_test.cpp
+     src/test/enginefilterbiquadtest.cpp
+     src/test/enginemixertest.cpp
+     src/test/enginemicrophonetest.cpp
+diff --git a/src/control/control.cpp b/src/control/control.cpp
+index c6a88b8..6005b07 100644
+--- a/src/control/control.cpp
++++ b/src/control/control.cpp
+@@ -1,6 +1,7 @@
+ #include "control/control.h"
+ 
+ #include "control/controlobject.h"
++#include "copilot/copilot_operation.h"
+ #include "moc_control.cpp"
+ #include "util/stat.h"
+ 
+@@ -274,6 +275,9 @@ void ControlDoublePrivate::reset() {
+ }
+ 
+ void ControlDoublePrivate::set(double value, QObject* pSender) {
++    const bool external = pSender != m_pCreatorCO.loadAcquire();
++    copilot::ExternalChange userAction(external);
++    if (external && copilot::watchedControl(m_key.group, m_key.item)) copilot::intervene();
+     // If the behavior says to ignore the set, ignore it.
+     QSharedPointer<ControlNumericBehavior> pBehavior = m_pBehavior;
+     if (!pBehavior.isNull() && !pBehavior->setFilter(&value)) {
+diff --git a/src/engine/cachingreader/cachingreader.cpp b/src/engine/cachingreader/cachingreader.cpp
+index 45a83cf..20a4c3d 100644
+--- a/src/engine/cachingreader/cachingreader.cpp
++++ b/src/engine/cachingreader/cachingreader.cpp
+@@ -225,7 +225,7 @@ void CachingReader::process() {
+         auto* pChunk = update.takeFromWorker();
+         if (pChunk) {
+             // Result of a read request (with a chunk)
+-            DEBUG_ASSERT(atomicLoadRelaxed(m_state) != STATE_IDLE);
++            DEBUG_ASSERT(m_state.loadAcquire() != STATE_IDLE);
+             DEBUG_ASSERT(
+                     update.status == CHUNK_READ_SUCCESS ||
+                     update.status == CHUNK_READ_EOF ||
+@@ -237,7 +237,7 @@ void CachingReader::process() {
+                 freeChunk(pChunk);
+                 continue;
+             }
+-            DEBUG_ASSERT(atomicLoadRelaxed(m_state) == STATE_TRACK_LOADED);
++            DEBUG_ASSERT(m_state.loadAcquire() == STATE_TRACK_LOADED);
+             if (update.status == CHUNK_READ_SUCCESS) {
+                 // Insert or freshen the chunk in the MRU/LRU list after
+                 // obtaining ownership from the worker.
+@@ -261,12 +261,12 @@ void CachingReader::process() {
+                 // or the cache has been already cleared.
+                 // In case of two consecutive load events, we receive two consecutive
+                 // TRACK_LOADED without a chunk in between, assert this here.
+-                DEBUG_ASSERT(atomicLoadRelaxed(m_state) == STATE_TRACK_LOADING ||
+-                        (atomicLoadRelaxed(m_state) == STATE_TRACK_LOADED &&
++                DEBUG_ASSERT(m_state.loadAcquire() == STATE_TRACK_LOADING ||
++                        (m_state.loadAcquire() == STATE_TRACK_LOADED &&
+                                 !m_mruCachingReaderChunk && !m_lruCachingReaderChunk));
+                 // now purge also the recently used chunk list from the old track.
+                 if (m_mruCachingReaderChunk || m_lruCachingReaderChunk) {
+-                    DEBUG_ASSERT(atomicLoadRelaxed(m_state) == STATE_TRACK_LOADING);
++                    DEBUG_ASSERT(m_state.loadAcquire() == STATE_TRACK_LOADING);
+                     freeAllChunks();
+                 }
+                 // Reset the readable frame index range
+@@ -277,10 +277,15 @@ void CachingReader::process() {
+                 // This message could be processed later when a new
+                 // track is already loading! In this case the TRACK_LOADED will
+                 // be the very next status update.
++                // Publish a fully empty cache before IDLE. This also allows
++                // the isolated Copilot path to install into an empty reader
++                // without a stale TRACK_LOADED event racing manual requests.
++                freeAllChunks();
++                m_readableFrameIndexRange = mixxx::IndexRange();
+                 if (!m_state.testAndSetRelease(STATE_TRACK_UNLOADING, STATE_IDLE)) {
+                     DEBUG_ASSERT(
+-                            atomicLoadRelaxed(m_state) == STATE_TRACK_LOADING ||
+-                            atomicLoadRelaxed(m_state) == STATE_IDLE);
++                            m_state.loadAcquire() == STATE_TRACK_LOADING ||
++                            m_state.loadAcquire() == STATE_IDLE);
+                 }
+             }
+         }
+@@ -317,7 +322,7 @@ CachingReader::ReadResult CachingReader::read(SINT startSample, SINT numSamples,
+     }
+ 
+     // If no track is loaded, don't do anything.
+-    if (atomicLoadRelaxed(m_state) != STATE_TRACK_LOADED) {
++    if (m_state.loadAcquire() != STATE_TRACK_LOADED) {
+         return ReadResult::UNAVAILABLE;
+     }
+ 
+@@ -517,7 +522,7 @@ CachingReader::ReadResult CachingReader::read(SINT startSample, SINT numSamples,
+ 
+ void CachingReader::hintAndMaybeWake(const HintVector& hintList) {
+     // If no file is loaded, skip.
+-    if (atomicLoadRelaxed(m_state) != STATE_TRACK_LOADED) {
++    if (m_state.loadAcquire() != STATE_TRACK_LOADED) {
+         return;
+     }
+ 
+@@ -600,3 +605,26 @@ void CachingReader::hintAndMaybeWake(const HintVector& hintList) {
+         m_worker.workReady();
+     }
+ }
++
++bool CachingReader::copilotIdle() const {
++    return m_state.loadAcquire() == STATE_IDLE;
++}
++void CachingReader::newCopilotTrack(TrackPointer track, CopilotLoadOperationPtr operation,
++        QObject* context, CachingReaderWorker::CopilotCommit commit,
++        CachingReaderWorker::CopilotDone done) {
++    // Unlike newTrack(), preparing a candidate does not modify reader state.
++    m_worker.newCopilotTrack(std::move(track), std::move(operation), context,
++            std::move(commit), std::move(done));
++}
++bool CachingReader::canInstallCopilot() const {
++    return copilotIdle() && !m_mruCachingReaderChunk && !m_lruCachingReaderChunk &&
++            m_allocatedCachingReaderChunks.isEmpty() && m_worker.canInstallCopilot();
++}
++void CachingReader::installCopilot(CopilotCandidate& candidate, mixxx::SampleBuffer& buffer) {
++    DEBUG_ASSERT(canInstallCopilot());
++    const auto range = candidate.source->frameIndexRange();
++    m_worker.installCopilot(candidate, buffer);
++    m_readableFrameIndexRange = range;
++    // Consumer reads use acquire; publish only after source/range are complete.
++    m_state.storeRelease(STATE_TRACK_LOADED);
++}
+diff --git a/src/engine/cachingreader/cachingreader.h b/src/engine/cachingreader/cachingreader.h
+index 6d18841..4778b47 100644
+--- a/src/engine/cachingreader/cachingreader.h
++++ b/src/engine/cachingreader/cachingreader.h
+@@ -112,6 +112,14 @@ class CachingReader : public QObject {
+     // processed in the work thread, so the reader must be woken up via wake()
+     // for this to take effect.
+     void newTrack(TrackPointer pTrack);
++    bool copilotIdle() const;
++    bool copilotReady() const { return m_state.loadAcquire() == STATE_TRACK_LOADED; }
++    void newCopilotTrack(TrackPointer track, CopilotLoadOperationPtr operation,
++            QObject* context, CachingReaderWorker::CopilotCommit commit,
++            CachingReaderWorker::CopilotDone done);
++    bool canInstallCopilot() const;
++    void installCopilot(CopilotCandidate& candidate, mixxx::SampleBuffer& buffer);
++
+ 
+     void setScheduler(EngineWorkerScheduler* pScheduler) {
+         m_worker.setScheduler(pScheduler);
+diff --git a/src/engine/cachingreader/cachingreaderworker.cpp b/src/engine/cachingreader/cachingreaderworker.cpp
+index e21ee8e..95cd764 100644
+--- a/src/engine/cachingreader/cachingreaderworker.cpp
++++ b/src/engine/cachingreader/cachingreaderworker.cpp
+@@ -1,6 +1,8 @@
+ #include "engine/cachingreader/cachingreaderworker.h"
+ 
+ #include <QAtomicInt>
++#include <condition_variable>
++#include <mutex>
+ #include <QtDebug>
+ 
+ #include "analyzer/analyzersilence.h"
+@@ -127,6 +129,14 @@ void CachingReaderWorker::run() {
+                 // here, the engine is already stopped
+                 unloadTrack();
+             }
++        } else if (m_copilotAvailable.loadAcquire()) {
++            std::shared_ptr<CopilotRequest> nativeRequest;
++            {
++                const auto locker = lockMutex(&m_newTrackMutex);
++                nativeRequest = std::move(m_copilotRequest);
++                m_copilotAvailable.storeRelease(0);
++            }
++            if (nativeRequest) prepareCopilot(nativeRequest);
+         } else if (m_pChunkReadRequestFIFO->read(&request, 1) == 1) {
+             // Read the requested chunk and send the result
+             const ReaderStatusUpdate update = processReadRequest(request);
+@@ -156,6 +166,8 @@ void CachingReaderWorker::closeAudioSource() {
+         m_pAudioSource.reset();
+     }
+ 
++    m_copilotSnapshot.reset();
++
+     // This function has to be called with the engine stopped only
+     // to avoid collecting new requests for the old track
+     DEBUG_ASSERT(!m_pChunkReadRequestFIFO->readAvailable());
+@@ -301,3 +313,84 @@ void CachingReaderWorker::verifyFirstSound(const CachingReaderChunk* pChunk) {
+         m_firstSoundFrameToVerify = mixxx::audio::FramePos();
+     }
+ }
++
++void CachingReaderWorker::newCopilotTrack(TrackPointer track,
++        CopilotLoadOperationPtr operation, QObject* context,
++        CopilotCommit commit, CopilotDone done) {
++    {
++        const auto locker = lockMutex(&m_newTrackMutex);
++        if (m_copilotRequest) {
++            // The new operation has already invalidated the old epoch. This
++            // request has not left the worker queue, so no commit can race it.
++            m_copilotRequest->operation->cancelled.store(true, std::memory_order_release);
++        }
++        m_copilotRequest = std::make_shared<CopilotRequest>(CopilotRequest{
++                std::move(track), std::move(operation), context,
++                std::move(commit), std::move(done)});
++        m_copilotAvailable.storeRelease(1);
++    }
++    workReady();
++}
++
++bool CachingReaderWorker::canInstallCopilot() const {
++    return !m_pAudioSource && !m_newTrackAvailable.loadAcquire() &&
++            !m_pChunkReadRequestFIFO->readAvailable() &&
++            !m_pReaderStatusFIFO->readAvailable();
++}
++
++void CachingReaderWorker::installCopilot(CopilotCandidate& candidate,
++        mixxx::SampleBuffer& buffer) {
++    // No file I/O, decoding, blocking FIFO or source destruction in this GUI commit.
++    // The worker is quiescent and the destination has no source to replace.
++    DEBUG_ASSERT(canInstallCopilot());
++    m_pAudioSource = std::move(candidate.source);
++    m_copilotSnapshot = std::move(candidate.snapshot);
++    m_tempReadBuffer.swap(buffer);
++    m_firstSoundFrameToVerify = mixxx::audio::kInvalidFramePos;
++}
++
++void CachingReaderWorker::prepareCopilot(const std::shared_ptr<CopilotRequest>& request) {
++    struct Prepared {
++        CopilotCandidate candidate;
++        mixxx::SampleBuffer buffer;
++        QString code;
++        QString detail;
++        std::mutex mutex;
++        std::condition_variable condition;
++        bool finished{false};
++    };
++    auto prepared = std::make_shared<Prepared>();
++    prepared->candidate = prepareCopilotCandidate(request->track,
++            request->operation->expectedHash,
++            [this, request] { return m_stop.loadAcquire() || !request->operation->pending(); },
++            &prepared->code, &prepared->detail);
++    if (prepared->candidate.source) {
++        mixxx::SampleBuffer(prepared->candidate.source->getSignalInfo().frames2samples(
++                CachingReaderChunk::kFrames)).swap(prepared->buffer);
++    }
++    QPointer<CachingReaderWorker> self(this);
++    if (request->context) {
++        QMetaObject::invokeMethod(request->context, [self, request, prepared] {
++            if (self && !self->m_stop.loadAcquire()) {
++                if (prepared->candidate.source) {
++                    request->commit(prepared->candidate, prepared->buffer,
++                            &prepared->code, &prepared->detail);
++                }
++                request->done(prepared->code, prepared->detail);
++            }
++            {
++                std::lock_guard<std::mutex> lock(prepared->mutex);
++                prepared->finished = true;
++            }
++            prepared->condition.notify_one();
++        }, Qt::QueuedConnection);
++        // Unlike BlockingQueuedConnection this exits during quitWait(), even
++        // when the GUI is shutting down and no longer processes queued events.
++        std::unique_lock<std::mutex> lock(prepared->mutex);
++        while (!prepared->finished && !m_stop.loadAcquire()) {
++            prepared->condition.wait_for(lock, std::chrono::milliseconds(50));
++        }
++    }
++    // Rejected sources are closed here on the worker, never in the audio callback.
++    if (prepared->candidate.source) prepared->candidate.source->close();
++}
+diff --git a/src/engine/cachingreader/cachingreaderworker.h b/src/engine/cachingreader/cachingreaderworker.h
+index 309edbd..c01ec47 100644
+--- a/src/engine/cachingreader/cachingreaderworker.h
++++ b/src/engine/cachingreader/cachingreaderworker.h
+@@ -1,6 +1,11 @@
+ #pragma once
+ 
+ #include <QMutex>
++#include <QPointer>
++#include <functional>
++#include <memory>
++#include "copilot/copilot_candidate.h"
++#include "copilot/copilot_operation.h"
+ #include <QString>
+ 
+ #include "audio/frame.h"
+@@ -104,6 +109,14 @@ class CachingReaderWorker : public EngineWorker {
+ 
+     // Request to load a new track. wake() must be called afterwards.
+     void newTrack(TrackPointer pTrack);
++    using CopilotCommit = std::function<bool(CopilotCandidate&, mixxx::SampleBuffer&, QString*, QString*)>;
++    using CopilotDone = std::function<void(const QString&, const QString&)>;
++    void newCopilotTrack(TrackPointer track, CopilotLoadOperationPtr operation,
++            QObject* context, CopilotCommit commit, CopilotDone done);
++    // GUI-only, while this worker is waiting for its commit callback.
++    bool canInstallCopilot() const;
++    void installCopilot(CopilotCandidate& candidate, mixxx::SampleBuffer& buffer);
++
+ 
+     // Run upkeep operations like loading tracks and reading from file. Run by a
+     // thread pool via the EngineWorkerScheduler.
+@@ -131,6 +144,18 @@ class CachingReaderWorker : public EngineWorker {
+     QMutex m_newTrackMutex;
+     QAtomicInt m_newTrackAvailable;
+     TrackPointer m_pNewTrack;
++    struct CopilotRequest {
++        TrackPointer track;
++        CopilotLoadOperationPtr operation;
++        QPointer<QObject> context;
++        CopilotCommit commit;
++        CopilotDone done;
++    };
++    std::shared_ptr<CopilotRequest> m_copilotRequest;
++    QAtomicInt m_copilotAvailable{0};
++    std::shared_ptr<CopilotFileSnapshot> m_copilotSnapshot;
++    void prepareCopilot(const std::shared_ptr<CopilotRequest>& request);
++
+ 
+     void discardAllPendingRequests();
+ 
+diff --git a/src/engine/channels/enginedeck.cpp b/src/engine/channels/enginedeck.cpp
+index 71a926a..aa49dac 100644
+--- a/src/engine/channels/enginedeck.cpp
++++ b/src/engine/channels/enginedeck.cpp
+@@ -100,6 +100,10 @@ EngineBuffer* EngineDeck::getEngineBuffer() {
+ }
+ 
+ EngineChannel::ActiveState EngineDeck::updateActiveState() {
++    // A worker can finish unloading after this deck became inactive. Drain its
++    // status on the audio owner thread so the cache reaches a genuinely empty
++    // state even when EngineMixer no longer calls process() for this deck.
++    if (!m_pBuffer->isTrackLoaded()) m_pBuffer->processPendingReaderUpdates();
+     bool active = false;
+     if (m_bPassthroughWasActive && !m_bPassthroughIsActive) {
+         active = true;
+diff --git a/src/engine/controls/ratecontrol.cpp b/src/engine/controls/ratecontrol.cpp
+index cff8052..2e0903e 100644
+--- a/src/engine/controls/ratecontrol.cpp
++++ b/src/engine/controls/ratecontrol.cpp
+@@ -397,6 +397,7 @@ double RateControl::calculateSpeed(double baserate, double speed, bool paused,
+     *pReportScratching = false;
+     *pReportReverse = false;
+ 
++    m_copilotQuiescent.store(false, std::memory_order_release);
+     processTempRate(iSamplesPerBuffer);
+ 
+     double rate;
+@@ -503,6 +504,9 @@ double RateControl::calculateSpeed(double baserate, double speed, bool paused,
+             }
+         }
+     }
++    m_copilotQuiescent.store(m_pJogFilter->isSettled() &&
++                    !m_pScratchController->isEnabled(),
++            std::memory_order_release);
+     return rate;
+ }
+ 
+diff --git a/src/engine/controls/ratecontrol.h b/src/engine/controls/ratecontrol.h
+index ba8e5d6..4aeff7b 100644
+--- a/src/engine/controls/ratecontrol.h
++++ b/src/engine/controls/ratecontrol.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <atomic>
+ 
+ #include "control/pollingcontrolproxy.h"
+ #include "engine/controls/enginecontrol.h"
+@@ -78,6 +79,11 @@ public:
+           mixxx::audio::FramePos targetPos);
+   void notifySeek(mixxx::audio::FramePos position) override;
+   void resetPositionScratchController();
++  // The GUI reads only this snapshot. Filter/inertia state stays owned by
++  // the audio callback and is never reset as part of a native load.
++  bool isCopilotQuiescent() const {
++      return m_copilotQuiescent.load(std::memory_order_acquire);
++  }
+ 
+ public slots:
+   void slotRateRangeChanged(double);
+@@ -142,6 +148,8 @@ private:
+ 
+   std::unique_ptr<ControlObject> m_pJog;
+   std::unique_ptr<Rotary> m_pJogFilter;
++  static_assert(std::atomic<bool>::is_always_lock_free);
++  std::atomic<bool> m_copilotQuiescent{true};
+ 
+   ControlObject* m_pVCEnabled;
+   ControlObject* m_pVCScratching;
+diff --git a/src/engine/enginebuffer.cpp b/src/engine/enginebuffer.cpp
+index 83bd03b..a94a5fb 100644
+--- a/src/engine/enginebuffer.cpp
++++ b/src/engine/enginebuffer.cpp
+@@ -394,6 +394,7 @@ void EngineBuffer::setEngineMixer(EngineMixer* pEngineMixer) {
+ }
+ 
+ void EngineBuffer::queueNewPlaypos(mixxx::audio::FramePos position, enum SeekRequest seekType) {
++    if (!copilot::internalChange()) copilot::intervene();
+     // All seeks need to be done in the Engine thread so queue it up.
+     // Write the position before the seek type, to reduce a possible race
+     // condition effect
+@@ -402,15 +403,24 @@ void EngineBuffer::queueNewPlaypos(mixxx::audio::FramePos position, enum SeekReq
+         // use SEEK_STANDARD for that
+         seekType = SEEK_STANDARD;
+     }
+-    m_queuedSeek.setValue({position, seekType});
++    if (copilot::internalChange()) {
++        m_copilotInitialSeek = {position, seekType, true};
++        m_copilotInitialSeekPending.store(true, std::memory_order_release);
++    } else {
++        m_queuedSeek.setValue({position, seekType, false});
++    }
+ }
+ 
+ void EngineBuffer::requestSyncPhase() {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
+     // Don't overwrite m_iSeekQueued
+     m_iSeekPhaseQueued = 1;
+ }
+ 
+ void EngineBuffer::requestEnableSync(bool enabled) {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
+     // If we're not playing, the queued event won't get processed so do it now.
+     if (m_playButton->get() == 0.0) {
+         if (enabled) {
+@@ -440,6 +450,8 @@ void EngineBuffer::requestEnableSync(bool enabled) {
+ }
+ 
+ void EngineBuffer::requestSyncMode(SyncMode mode) {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
+     if (kLogger.traceEnabled()) {
+         kLogger.trace() << "requestSyncMode" << getGroup();
+     }
+@@ -574,6 +586,7 @@ void EngineBuffer::slotTrackLoaded(TrackPointer pTrack,
+ 
+     // Start buffer processing after all EngineContols are up to date
+     // with the current track e.g track is seeked to Cue
++    m_copilotBpmPriming.store(false, std::memory_order_release);
+     m_iTrackLoading = 0;
+ }
+ 
+@@ -590,6 +603,14 @@ void EngineBuffer::slotTrackLoadFailed(TrackPointer pTrack,
+ }
+ 
+ void EngineBuffer::ejectTrack() {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
++    if (copilot::publishing(this)) {
++        copilot::deferStructural([this] { ejectTrack(); });
++        return;
++    }
++    m_copilotSourceGeneration.fetch_add(1, std::memory_order_acq_rel);
++    m_copilotInitialSeekPending.store(false, std::memory_order_release);
+     // clear track values in any case, may fix https://github.com/mixxxdj/mixxx/issues/8000
+     if (kLogger.traceEnabled()) {
+         kLogger.trace() << "ejectTrack()";
+@@ -637,6 +658,7 @@ void EngineBuffer::ejectTrack() {
+         m_pRateControl->resetPositionScratchController();
+     }
+ 
++    m_copilotBpmPriming.store(false, std::memory_order_release);
+     m_iTrackLoading = 0;
+     m_pChannelToCloneFrom = nullptr;
+ }
+@@ -682,6 +704,7 @@ void EngineBuffer::notifyTrackLoaded(
+ }
+ 
+ void EngineBuffer::slotPassthroughChanged(double enabled) {
++    copilot::intervene();
+     if (enabled != 0) {
+         // If passthrough was enabled, stop playing the current track.
+         slotControlStop(1.0);
+@@ -774,6 +797,8 @@ void EngineBuffer::verifyPlay() {
+ }
+ 
+ void EngineBuffer::slotControlPlayRequest(double v) {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
+     bool oldPlay = m_playButton->toBool();
+     bool verifiedPlay = updateIndicatorsAndModifyPlay(v > 0.0, oldPlay);
+ 
+@@ -1307,7 +1332,10 @@ void EngineBuffer::processSyncRequests() {
+ void EngineBuffer::processSeek(bool paused) {
+     m_previousBufferSeek = false;
+ 
+-    const QueuedSeek queuedSeek = m_queuedSeek.getValue();
++    QueuedSeek queuedSeek = m_queuedSeek.getValue();
++    const bool initialPending = m_copilotInitialSeekPending.exchange(false, std::memory_order_acq_rel);
++    const bool usingInitialSeek = initialPending && queuedSeek.seekType == SEEK_NONE;
++    if (usingInitialSeek) queuedSeek = m_copilotInitialSeek;
+ 
+     SeekRequests seekType = queuedSeek.seekType;
+     mixxx::audio::FramePos position = queuedSeek.position;
+@@ -1315,6 +1343,8 @@ void EngineBuffer::processSeek(bool paused) {
+     // Add SEEK_PHASE bit, if any
+     if (m_iSeekPhaseQueued.fetchAndStoreRelease(0)) {
+         seekType |= SEEK_PHASE;
++        // The DJ's phase request keeps its ordinary SYNC behavior.
++        queuedSeek.copilotInitialization = false;
+     }
+ 
+     switch (seekType) {
+@@ -1373,20 +1403,31 @@ void EngineBuffer::processSeek(bool paused) {
+         if (kLogger.traceEnabled()) {
+             kLogger.trace() << "processSeek" << getGroup() << "Seek to" << position;
+         }
+-        setNewPlaypos(position);
++        if (queuedSeek.copilotInitialization) {
++            // Only the seek created by loading is isolated. A DJ seek replacing
++            // this queue entry has no tag and retains ordinary behavior.
++            copilot::InternalChange internal;
++            setNewPlaypos(position);
++        } else {
++            setNewPlaypos(position);
++        }
+         m_previousBufferSeek = true;
+     }
+-    // Reset the m_queuedSeek value after it has been processed in
+-    // setNewPlaypos() so that the Engine Controls have always access to the
+-    // position of the upcoming buffer cycle (used for loop cues)
+-    m_queuedSeek.setValue(kNoQueuedSeek);
++    // Native initialization never clears or writes the normal queue: a manual
++    // request arriving concurrently remains available for the next callback.
++    // Normal requests preserve Mixxx's existing queue semantics.
++    if (!usingInitialSeek) m_queuedSeek.setValue(kNoQueuedSeek);
+ }
+ 
+ void EngineBuffer::postProcessLocalBpm() {
++    if (m_copilotBpmPriming.load(std::memory_order_acquire) &&
++            m_iTrackLoading.loadAcquire() != 0) return;
+     m_pBpmControl->updateLocalBpm();
+ }
+ 
+ void EngineBuffer::postProcess(const int iBufferSize) {
++    const bool primeCopilotBpm = m_copilotBpmPriming.load(std::memory_order_acquire);
++    if (primeCopilotBpm && m_iTrackLoading.loadAcquire() != 0) return;
+     // The order of events here is very delicate.  It's necessary to update
+     // some values before others, because the later updates may require
+     // values from the first update. Do not make calls here that could affect
+@@ -1398,7 +1439,13 @@ void EngineBuffer::postProcess(const int iBufferSize) {
+     const mixxx::Bpm localBpm = m_pBpmControl->getLocalBpm();
+     double beatDistance = m_pBpmControl->updateBeatDistance();
+     const SyncMode mode = m_pSyncControl->getSyncMode();
+-    if (localBpm.isValid()) {
++    if (primeCopilotBpm) {
++        // Cache the loaded track's initial BPM without changing any other deck.
++        // This scope covers only initialization, never queued DJ SYNC actions.
++        copilot::InternalChange internal;
++        m_pSyncControl->setLocalBpm(localBpm);
++        m_copilotBpmPriming.store(false, std::memory_order_release);
++    } else if (localBpm.isValid()) {
+         m_pSyncControl->setLocalBpm(localBpm);
+         m_pSyncControl->reportPlayerSpeed(m_speed_old, m_scratching_old);
+         if (isLeader(mode)) {
+@@ -1531,6 +1578,16 @@ void EngineBuffer::hintReader(const double dRate) {
+ 
+ // WARNING: This method runs in the GUI thread
+ void EngineBuffer::loadTrack(TrackPointer pTrack, bool play, EngineChannel* pChannelToCloneFrom) {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
++    if (copilot::publishing(this)) {
++        copilot::deferStructural([this, pTrack, play, pChannelToCloneFrom] {
++            loadTrack(pTrack, play, pChannelToCloneFrom);
++        });
++        return;
++    }
++    m_copilotSourceGeneration.fetch_add(1, std::memory_order_acq_rel);
++    m_copilotInitialSeekPending.store(false, std::memory_order_release);
+     if (pTrack) {
+         // Signal to the reader to load the track. The reader will respond with
+         // trackLoading and then either with trackLoaded or trackLoadFailed signals.
+@@ -1617,3 +1674,125 @@ void EngineBuffer::setScalerForTest(
+     // This bool is permanently set and can't be undone.
+     m_bScalerOverride = true;
+ }
++
++
++bool EngineBuffer::canLoadCopilot() const {
++    for (const auto* name : {"rateSearch", "wheel", "jog", "scratch2", "scratch2_enable",
++                 "scratch_position_enable", "vinylcontrol_enabled", "slip_enabled", "reverseroll",
++                 "rate_temp_up", "rate_temp_down", "rate_temp_up_small", "rate_temp_down_small"}) {
++        const auto* control = ControlObject::getControl(ConfigKey(m_group, QString::fromLatin1(name)),
++                ControlFlag::NoWarnIfMissing);
++        if (control && control->get() != 0.0) return false;
++    }
++    const bool nativePending = m_copilotOperation && m_copilotOperation->pending();
++    return !nativePending && !m_pCurrentTrack && !m_pTrackLoaded->toBool() &&
++            !m_playButton->toBool() && m_iTrackLoading.loadAcquire() == 0 &&
++            m_pReader->copilotIdle() && m_pRateControl->isCopilotQuiescent() &&
++            m_pSyncControl->getSyncMode() == SyncMode::None &&
++            m_iEnableSyncQueued.loadAcquire() == SYNC_REQUEST_NONE &&
++            m_iSyncModeQueued.loadAcquire() == static_cast<int>(SyncMode::Invalid) &&
++            !m_pPassthroughEnabled->toBool()
++#ifdef __VINYLCONTROL__
++            && (!m_pVinylControlControl || !m_pVinylControlControl->isEnabled())
++#endif
++            ;
++}
++
++bool EngineBuffer::loadCopilot(TrackPointer track, CopilotLoadOperationPtr operation,
++        std::function<void()> adopt, CachingReaderWorker::CopilotDone done) {
++    if (!track || !operation || !operation->pending() || !canLoadCopilot()) return false;
++    m_copilotOperation = operation;
++    m_pReader->newCopilotTrack(track, operation, this,
++            [this, track, operation, adopt](CopilotCandidate& candidate,
++                    mixxx::SampleBuffer& buffer, QString* code, QString* detail) {
++        const auto fail = [&](const QString& reason) {
++            *code = reason;
++            *detail = QStringLiteral("La carga no modificó el deck de destino.");
++            return false;
++        };
++        if (operation->progress) operation->progress(QStringLiteral("LOADING"));
++        if (m_copilotOperation != operation || !operation->pending())
++            return fail(operation->expired() ? QStringLiteral("TIMEOUT") : QStringLiteral("CANCELLED"));
++        if (operation->validate && !operation->validate()) return fail(QStringLiteral("STATE_CHANGED"));
++        if (!candidate.snapshot->stillMatchesOriginal()) return fail(QStringLiteral("STATE_CHANGED"));
++        // Worker is quiescent. GUI loads cannot interleave this callback.
++        // All relevant direct control requests invalidate the global epoch.
++        m_copilotOperation.reset();
++        if (!canLoadCopilot() || !m_pReader->canInstallCopilot()) return fail(QStringLiteral("DECK_BUSY"));
++        m_copilotOperation = operation;
++        const auto rate = candidate.source->getSignalInfo().getSampleRate();
++        const double samples = CachingReaderChunk::dFrames2samples(candidate.source->frameLength());
++        const auto sourceGeneration = m_copilotSourceGeneration.load(std::memory_order_acquire);
++        // Recheck lease/session after filesystem and reader validation, with no
++        // potentially blocking file operation between this check and the CAS.
++        if (operation->validate && !operation->validate()) return fail(QStringLiteral("STATE_CHANGED"));
++        if (!operation->tryCommit()) return fail(QStringLiteral("STATE_CHANGED"));
++        // Irreversible linearization point. A later DJ action wins normally;
++        // it invalidates READY and must never cause a stop or a rollback.
++        copilot::InternalChange internal;
++        copilot::PublicationScope publication(this);
++        m_pause.lock();
++        m_iTrackLoading = 1;
++        m_copilotBpmPriming.store(true, std::memory_order_release);
++        m_pReader->installCopilot(candidate, buffer);
++        m_visualPlayPos->setInvalid();
++        m_playPos = kInitialPlayPosition;
++        m_pCurrentTrack = track;
++        m_bSlipEnabledProcessing = false;
++        m_slipPos = mixxx::audio::kStartFramePos;
++        m_dSlipRate = 0;
++        m_slipModeState = SlipModeState::Disabled;
++        m_pause.unlock();
++        adopt(); // silent pointer adoption; emits no control notifications
++        const auto current = [&] {
++            return m_copilotSourceGeneration.load(std::memory_order_acquire) == sourceGeneration &&
++                    m_pCurrentTrack == track && m_pReader->copilotReady();
++        };
++        const auto superseded = [&] {
++            *code = QStringLiteral("STATE_CHANGED");
++            *detail = QStringLiteral("El DJ reemplazó o expulsó el archivo después del commit. No se revirtió su acción.");
++            return true;
++        };
++        // No ControlObject notification is emitted while holding m_pause.
++        // Reentrant manual loads/ejects take precedence after every callback.
++        m_pTrackSamples->set(samples);
++        if (!current()) return superseded();
++        m_pTrackSampleRate->set(rate.toDouble());
++        if (!current()) return superseded();
++        m_pReplayGain->set(track->getReplayGain().getRatio());
++        if (!current()) return superseded();
++        const auto endPosition = getTrackEndPosition();
++        for (const auto& control : std::as_const(m_engineControls)) {
++            control->setFrameInfo(m_playPos, endPosition, rate);
++            control->trackLoaded(track);
++            if (!current()) return superseded();
++        }
++        // Unlike notifyTrackLoaded(), no scratch-position controller reset.
++        connect(track.get(), &Track::beatsUpdated, this,
++                &EngineBuffer::slotUpdatedTrackBeats, Qt::DirectConnection);
++        connect(track.get(), &Track::bpmLockChanged, m_pBpmControl,
++                &BpmControl::trackBpmLockChanged, Qt::DirectConnection);
++        m_pBpmControl->trackBpmLockChanged(track->isBpmLocked());
++        if (!current()) return superseded();
++        m_pTrackLoaded->forceSet(1);
++        if (!current()) return superseded();
++        emit trackLoaded(track, TrackPointer());
++        // Finish every native EngineControl before applying structural actions
++        // requested reentrantly. They keep their normal validation (e.g. eject
++        // while playing is rejected) and execute before audio or acknowledgement.
++        publication.finish();
++        if (!current()) return superseded();
++        // A pending manual load owns m_iTrackLoading; never release its gate.
++        m_iTrackLoading = 0;
++        *code = operation->untouchedAfterCommit() && !m_playButton->toBool()
++                ? QStringLiteral("LOADED") : QStringLiteral("STATE_CHANGED");
++        *detail = *code == QStringLiteral("LOADED")
++                ? QStringLiteral("Archivo instalado y pausado; BPM y CUE no fueron preparados.")
++                : QStringLiteral("Archivo instalado; el DJ intervino después del commit. No se detuvo ni revirtió su acción.");
++        return true;
++    }, [this, operation, done](const QString& code, const QString& detail) {
++        if (m_copilotOperation == operation) m_copilotOperation.reset();
++        done(code, detail);
++    });
++    return true;
++}
+diff --git a/src/engine/enginebuffer.h b/src/engine/enginebuffer.h
+index 57f0b9a..2490da5 100644
+--- a/src/engine/enginebuffer.h
++++ b/src/engine/enginebuffer.h
+@@ -212,6 +212,16 @@ class EngineBuffer : public EngineObject {
+     // asynchronous, EngineBuffer will emit a trackLoaded signal when the load
+     // has completed.
+     void loadTrack(TrackPointer pTrack, bool play, EngineChannel* pChannelToCloneFrom);
++    bool canLoadCopilot() const;
++    // Audio thread only, including callbacks when the deck is inactive.
++    void processPendingReaderUpdates() {
++        if (!m_pause.tryLock()) return;
++        if (!m_pCurrentTrack && m_iTrackLoading.loadAcquire() == 0) m_pReader->process();
++        m_pause.unlock();
++    }
++    bool loadCopilot(TrackPointer track, CopilotLoadOperationPtr operation,
++            std::function<void()> adopt, CachingReaderWorker::CopilotDone done);
++
+ 
+     void setChannelIndex(int channelIndex) {
+         m_channelIndex = channelIndex;
+@@ -253,6 +263,7 @@ class EngineBuffer : public EngineObject {
+     struct QueuedSeek {
+         mixxx::audio::FramePos position;
+         enum SeekRequest seekType;
++        bool copilotInitialization;
+     };
+ 
+     // Add an engine control to the EngineBuffer
+@@ -449,12 +460,16 @@ class EngineBuffer : public EngineObject {
+     QAtomicInt m_iEnableSyncQueued;
+     QAtomicInt m_iSyncModeQueued;
+     ControlValueAtomic<QueuedSeek> m_queuedSeek;
++    // GUI writes only while the destination loading gate is closed. Audio
++    // consumes it once; it never shares the normal DJ seek queue.
++    QueuedSeek m_copilotInitialSeek{mixxx::audio::kInvalidFramePos, SEEK_NONE, true};
++    std::atomic<bool> m_copilotInitialSeekPending{false};
+     bool m_previousBufferSeek = false;
+ 
+     /// Indicates that no seek is queued
+-    static constexpr QueuedSeek kNoQueuedSeek = {mixxx::audio::kInvalidFramePos, SEEK_NONE};
++    static constexpr QueuedSeek kNoQueuedSeek = {mixxx::audio::kInvalidFramePos, SEEK_NONE, false};
+     /// indicates a clone seek on a bosition from another deck
+-    static constexpr QueuedSeek kCloneSeek = {mixxx::audio::kInvalidFramePos, SEEK_CLONE};
++    static constexpr QueuedSeek kCloneSeek = {mixxx::audio::kInvalidFramePos, SEEK_CLONE, false};
+     QAtomicPointer<EngineChannel> m_pChannelToCloneFrom;
+ 
+     // Is true if the previous buffer was silent due to pausing
+@@ -465,6 +480,10 @@ class EngineBuffer : public EngineObject {
+     mixxx::audio::SampleRate m_sampleRate;
+ 
+     TrackPointer m_pCurrentTrack;
++    CopilotLoadOperationPtr m_copilotOperation; // GUI thread only
++    std::atomic<bool> m_copilotBpmPriming{false};
++    std::atomic<std::uint64_t> m_copilotSourceGeneration{0};
++
+ #ifdef __SCALER_DEBUG__
+     QFile df;
+     QTextStream writer;
+diff --git a/src/engine/sync/synccontrol.cpp b/src/engine/sync/synccontrol.cpp
+index 2b1e380..18bf134 100644
+--- a/src/engine/sync/synccontrol.cpp
++++ b/src/engine/sync/synccontrol.cpp
+@@ -1,4 +1,5 @@
+ #include "engine/sync/synccontrol.h"
++#include "copilot/copilot_operation.h"
+ 
+ #include "control/controlobject.h"
+ #include "control/controlproxy.h"
+@@ -408,6 +409,7 @@ void SyncControl::trackBeatsUpdated(mixxx::BeatsPointer pBeats) {
+ }
+ 
+ void SyncControl::notifySeek(mixxx::audio::FramePos position) {
++    if (copilot::internalChange()) return;
+     m_pEngineSync->notifySeek(this, position);
+ }
+ 
+@@ -528,6 +530,7 @@ void SyncControl::setLocalBpm(mixxx::Bpm localBpm) {
+         return;
+     }
+     m_prevLocalBpm.setValue(localBpm);
++    if (copilot::internalChange()) return;
+ 
+     SyncMode syncMode = getSyncMode();
+     if (syncMode <= SyncMode::None) {
+@@ -563,6 +566,8 @@ void SyncControl::updateAudible() {
+ }
+ 
+ void SyncControl::slotRateChanged() {
++    if (copilot::internalChange()) return;
++    copilot::intervene();
+     mixxx::Bpm bpm = getLocalBpm();
+     if (!bpm.isValid()) {
+         return;
+diff --git a/src/mixer/basetrackplayer.cpp b/src/mixer/basetrackplayer.cpp
+index 170efa5..018e163 100644
+--- a/src/mixer/basetrackplayer.cpp
++++ b/src/mixer/basetrackplayer.cpp
+@@ -371,6 +371,13 @@ void BaseTrackPlayerImpl::loadTrack(TrackPointer pTrack) {
+ }
+ 
+ void BaseTrackPlayerImpl::slotEjectTrack(double v) {
++    copilot::ExternalChange userAction;
++    if (v > 0) copilot::intervene();
++    auto* engine = m_pChannel->getEngineBuffer();
++    if (v > 0 && copilot::publishing(engine)) {
++        copilot::deferStructural([this, v] { slotEjectTrack(v); });
++        return;
++    }
+     if (v <= 0) {
+         return;
+     }
+@@ -512,6 +519,15 @@ void BaseTrackPlayerImpl::disconnectLoadedTrack() {
+ }
+ 
+ void BaseTrackPlayerImpl::slotLoadTrack(TrackPointer pNewTrack, bool bPlay) {
++    copilot::ExternalChange userAction;
++    copilot::intervene();
++    auto* engine = m_pChannel->getEngineBuffer();
++    if (copilot::publishing(engine)) {
++        copilot::deferStructural([this, pNewTrack, bPlay] {
++            slotLoadTrack(pNewTrack, bPlay);
++        });
++        return;
++    }
+     //qDebug() << "BaseTrackPlayerImpl::slotLoadTrack" << getGroup() << pNewTrack.get();
+     // Before loading the track, ensure we have access. This uses lazy
+     // evaluation to make sure track isn't NULL before we dereference it.
+@@ -589,6 +605,13 @@ void BaseTrackPlayerImpl::slotTrackLoaded(TrackPointer pNewTrack,
+         emit playerEmpty();
+         emit trackRatingChanged(0);
+     } else if (pNewTrack && pNewTrack == m_pLoadedTrack) {
++        const bool copilotLoaded = m_copilotCommittedTrack == pNewTrack;
++        if (copilotLoaded) {
++            m_copilotCommittedTrack.reset();
++            emit loadingTrack(pNewTrack, pOldTrack);
++            // A script/controller may request a manual load reentrantly.
++            if (m_pLoadedTrack != pNewTrack) return;
++        }
+         // NOTE(uklotzde): In a previous version track metadata was reloaded
+         // from the source file at this point again. This is no longer necessary
+         // since track objects will always be created in a controlled manner
+@@ -599,10 +622,15 @@ void BaseTrackPlayerImpl::slotTrackLoaded(TrackPointer pNewTrack,
+ 
+         // Update the BPM and duration values that are stored in ControlObjects
+         m_pDuration->set(m_pLoadedTrack->getDuration());
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+         m_pFileBPM->set(m_pLoadedTrack->getBpm());
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+         m_pKey->set(m_pLoadedTrack->getKey());
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+         slotSetTrackColor(m_pLoadedTrack->getColor());
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+ 
++        if (!copilotLoaded) {
+         if(m_pConfig->getValue(
+                 ConfigKey("[Mixer Profile]", "EqAutoReset"), false)) {
+             if (m_pLowFilter) {
+@@ -663,8 +691,12 @@ void BaseTrackPlayerImpl::slotTrackLoaded(TrackPointer pNewTrack,
+             }
+         }
+ 
++        } // Copilot loading never applies EQ/gain/pitch/rate/clone resets.
++        m_copilotCommittedTrack.reset();
+         emit newTrackLoaded(m_pLoadedTrack);
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+         emit trackRatingChanged(m_pLoadedTrack->getRating());
++        if (copilotLoaded && m_pLoadedTrack != pNewTrack) return;
+     } else {
+         // this is the result from an outdated load or unload signal
+         // A new load is already pending
+@@ -967,3 +999,24 @@ void BaseTrackPlayerImpl::setReplayGain(double value) {
+     m_pReplayGain->set(value);
+     m_replaygainPending = false;
+ }
++
++
++bool BaseTrackPlayerImpl::canLoadCopilot() const {
++    return !m_pLoadedTrack && m_pChannel->getEngineBuffer()->canLoadCopilot();
++}
++bool BaseTrackPlayerImpl::loadCopilot(TrackPointer track, CopilotLoadOperationPtr operation) {
++    if (!canLoadCopilot()) return false;
++    return m_pChannel->getEngineBuffer()->loadCopilot(track, operation,
++            [this, track] {
++                DEBUG_ASSERT(!m_pLoadedTrack);
++                m_copilotCommittedTrack = track;
++                m_pLoadedTrack = track;
++                connectLoadedTrack();
++            }, [this, track, operation](const QString& code, const QString& detail) {
++                const bool exact = m_pLoadedTrack == track &&
++                        m_pChannel->getEngineBuffer()->getLoadedTrack() == track;
++                emit copilotLoadFinished(operation->id,
++                        code == QStringLiteral("LOADED") && (!exact || !operation->untouchedAfterCommit())
++                                ? QStringLiteral("STATE_CHANGED") : code, detail);
++            });
++}
+diff --git a/src/mixer/basetrackplayer.h b/src/mixer/basetrackplayer.h
+index f23c260..2d0bced 100644
+--- a/src/mixer/basetrackplayer.h
++++ b/src/mixer/basetrackplayer.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include "copilot/copilot_operation.h"
+ 
+ #include "engine/channels/enginechannel.h"
+ #include "mixer/baseplayer.h"
+@@ -39,6 +40,9 @@ class BaseTrackPlayer : public BasePlayer {
+     ~BaseTrackPlayer() override = default;
+ 
+     virtual TrackPointer getLoadedTrack() const = 0;
++    virtual bool canLoadCopilot() const { return false; }
++    virtual bool loadCopilot(TrackPointer, CopilotLoadOperationPtr) { return false; }
++
+     virtual void setupEqControls() = 0;
+     virtual bool isTrackMenuControlAvailable() {
+         return false;
+@@ -53,6 +57,7 @@ class BaseTrackPlayer : public BasePlayer {
+     virtual void slotTrackRatingChangeRequest(int){};
+ 
+   signals:
++    void copilotLoadFinished(const QString& id, const QString& code, const QString& detail);
+     void newTrackLoaded(TrackPointer pLoadedTrack);
+     void trackUnloaded(TrackPointer pUnloadedTrack);
+     void loadingTrack(TrackPointer pNewTrack, TrackPointer pOldTrack);
+@@ -77,6 +82,9 @@ class BaseTrackPlayerImpl : public BaseTrackPlayer {
+     ~BaseTrackPlayerImpl() override;
+ 
+     TrackPointer getLoadedTrack() const final;
++    bool canLoadCopilot() const final;
++    bool loadCopilot(TrackPointer track, CopilotLoadOperationPtr operation) final;
++
+ 
+     /// TODO(XXX): Only exposed to let the passthrough AudioInput get
+     /// connected. Delete me when EngineMixer supports AudioInput assigning.
+@@ -142,6 +150,8 @@ class BaseTrackPlayerImpl : public BaseTrackPlayer {
+     UserSettingsPointer m_pConfig;
+     EngineMixer* m_pEngineMixer;
+     TrackPointer m_pLoadedTrack;
++    TrackPointer m_copilotCommittedTrack;
++
+     TrackId m_pPrevFailedTrackId;
+     EngineDeck* m_pChannel;
+     bool m_replaygainPending;
+diff --git a/src/mixer/playermanager.cpp b/src/mixer/playermanager.cpp
+index 3c765eb..e77b311 100644
+--- a/src/mixer/playermanager.cpp
++++ b/src/mixer/playermanager.cpp
+@@ -1,4 +1,5 @@
+ #include "mixer/playermanager.h"
++#include "copilot/copilot_bridge.h"
+ 
+ #include <QRegularExpression>
+ 
+@@ -136,6 +137,7 @@ PlayerManager::PlayerManager(UserSettingsPointer pConfig,
+     m_pSamplerBank = new SamplerBank(m_pConfig, this);
+ 
+     m_cloneTimer.start();
++    startCopilotBridge(this);
+ }
+ 
+ PlayerManager::~PlayerManager() {
+diff --git a/src/sources/soundsourceproxy.cpp b/src/sources/soundsourceproxy.cpp
+index d39eec7..ecf1742 100644
+--- a/src/sources/soundsourceproxy.cpp
++++ b/src/sources/soundsourceproxy.cpp
+@@ -426,6 +426,14 @@ SoundSourceProxy::SoundSourceProxy(TrackPointer pTrack)
+     findProviderAndInitSoundSource();
+ }
+ 
++SoundSourceProxy::SoundSourceProxy(TrackPointer pTrack, const QUrl& verifiedSourceUrl,
++        const QString& fileType)
++        : m_pTrack(std::move(pTrack)),
++          m_url(verifiedSourceUrl),
++          m_providerRegistrations(allProviderRegistrationsForFileType(fileType)) {
++    findProviderAndInitSoundSource();
++}
++
+ SoundSourceProxy::SoundSourceProxy(const QUrl& url)
+         : m_url(url),
+           m_providerRegistrations(allProviderRegistrationsForUrl(m_url)) {
+diff --git a/src/sources/soundsourceproxy.h b/src/sources/soundsourceproxy.h
+index 6b6b387..371c77f 100644
+--- a/src/sources/soundsourceproxy.h
++++ b/src/sources/soundsourceproxy.h
+@@ -64,6 +64,11 @@ class SoundSourceProxy {
+ 
+     explicit SoundSourceProxy(TrackPointer pTrack);
+ 
++    // Experimental Copilot only: decode a sealed byte snapshot while retaining
++    // the original Track identity. Ordinary loads keep the constructor above.
++    SoundSourceProxy(TrackPointer pTrack, const QUrl& verifiedSourceUrl,
++            const QString& fileType);
++
+     // Only needed for testing all available providers explicitly
+     SoundSourceProxy(
+             TrackPointer pTrack,
+diff --git a/src/util/rotary.cpp b/src/util/rotary.cpp
+index 45f3054..5337d56 100644
+--- a/src/util/rotary.cpp
++++ b/src/util/rotary.cpp
+@@ -51,6 +51,13 @@ double Rotary::fillBuffer(double dValue) {
+     return dValue/m_dCalibration;
+ }
+ 
++bool Rotary::isSettled() const {
++    for (int i = 0; i < m_iFilterLength; ++i) {
++        if (m_pFilter[i] != 0.0) return false;
++    }
++    return true;
++}
++
+ void Rotary::calibrate(double dValue) {
+     m_dCalibration += dValue;
+     m_iCalibrationCount += 1;
+diff --git a/src/util/rotary.h b/src/util/rotary.h
+index 52c7326..01b0c9f 100644
+--- a/src/util/rotary.h
++++ b/src/util/rotary.h
+@@ -16,6 +16,9 @@ class Rotary {
+     double getCalibration();
+     // Low pass filtered rotary event
+     double filter(double dValue);
++    // Call only on the filter's owning thread. A zero output alone does not
++    // imply that positive/negative values in the delay line have settled.
++    bool isSettled() const;
+     // Hard set event value
+     double fillBuffer(double dValue);
+     // Collect calibration data

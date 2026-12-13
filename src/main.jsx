@@ -403,7 +403,9 @@ function App() {
               <div>
                 <strong>
                   {native
-                    ? 'Puente nativo · prototipo de observación'
+                    ? canPrepare
+                      ? 'Puente nativo · carga disponible'
+                      : 'Puente nativo · prototipo de observación'
                     : connected
                       ? 'Monitor real de Mixxx · solo lectura'
                       : 'Esperando conexión MIDI'}
@@ -427,10 +429,14 @@ function App() {
                     <Sparkles size={18} />
                   </div>
                   <div>
-                    <strong>Preparación automática</strong>
+                    <strong>
+                      {native ? 'Carga automática de playlist' : 'Preparación automática'}
+                    </strong>
                     <span>
                       {native
-                        ? 'Bloqueada · falta carga atómica dentro de Mixxx'
+                        ? canPrepare
+                          ? 'Solo deck vacío autorizado · BPM y CUE manuales'
+                          : 'Bloqueada · esta variante no ofrece carga segura'
                         : !simulation
                           ? 'No disponible en Mixxx · sin carga por ruta verificada'
                           : state.engine.pending
@@ -444,7 +450,9 @@ function App() {
                     checked={state.engine.auto}
                     label="Preparación automática"
                     disabled={!canPrepare}
-                    onChange={(enabled) => send('auto', { enabled })}
+                    onChange={(enabled) =>
+                      send('auto', { enabled, scope: native ? 'load' : 'prepare' })
+                    }
                   />
                 </div>
                 <div className="safe-control">
@@ -460,6 +468,38 @@ function App() {
                   />
                 </div>
               </div>
+              {native && state.connection.operation && (
+                <section
+                  className="card native-operation"
+                  role="status"
+                  aria-label="Estado de carga nativa"
+                >
+                  <span className="eyebrow">
+                    CARGA NATIVA · DECK {state.connection.operation.deckId}
+                  </span>
+                  <h3>
+                    {{
+                      REQUESTED: 'Solicitud enviada',
+                      PREPARING: 'Validando archivo candidato',
+                      LOADING: 'Carga en curso',
+                      LOADED: 'Archivo cargado · preparación manual pendiente',
+                      CANCELLED: 'Operación cancelada',
+                      DECK_BUSY: 'Deck ocupado',
+                      STATE_CHANGED: 'El estado cambió',
+                      FILE_NOT_FOUND: 'Archivo no encontrado',
+                      FILE_CHANGED: 'El archivo cambió',
+                      TIMEOUT: 'Tiempo de espera agotado',
+                      ERROR: 'Carga fallida',
+                    }[state.connection.operation.state] || 'Operación rechazada'}
+                  </h3>
+                  <p>{state.connection.operation.title}</p>
+                  <p>{state.connection.operation.message}</p>
+                  <small>
+                    PLAY, transición, BPM y CUE permanecen bajo tu control. Cargado no significa
+                    preparado.
+                  </small>
+                </section>
+              )}
               <div className="decks-grid">
                 {state.connection.decks.map((deck) => (
                   <Deck
@@ -467,6 +507,8 @@ function App() {
                     deck={deck}
                     simulation={simulation}
                     native={native}
+                    canLoad={canPrepare}
+                    pending={state.engine.pending || state.connection.pending}
                     connected={connected}
                     send={send}
                     recorded={played.has(deck.trackId)}
@@ -549,7 +591,7 @@ function App() {
                           {next.technique}
                         </span>
                         <p>{next.explanation}</p>
-                        {next.canMatch && (
+                        {next.canMatch && state.connection.capabilities.tempo && (
                           <small>
                             Ajuste de tempo previsto: {next.tempoPercent > 0 ? '+' : ''}
                             {next.tempoPercent.toFixed(2)} %
@@ -558,11 +600,20 @@ function App() {
                       </div>
                       <button
                         className="button primary prepare-button"
-                        disabled={!canPrepare || state.engine.pending || playingCount !== 1}
-                        onClick={() => send('prepare')}
+                        disabled={
+                          !canPrepare ||
+                          state.engine.pending ||
+                          playingCount !== 1 ||
+                          (native && !state.connection.decks.some((d) => d.nativeLoadAuthorized))
+                        }
+                        onClick={() => send(native ? 'native.loadNext' : 'prepare')}
                       >
                         <AudioLines size={17} />
-                        {state.engine.pending ? 'Preparando…' : 'Preparar siguiente'}
+                        {state.engine.pending
+                          ? 'Procesando…'
+                          : native
+                            ? 'Cargar siguiente'
+                            : 'Preparar siguiente'}
                         <ArrowRight size={16} />
                       </button>
                       {native && (
@@ -597,7 +648,9 @@ function App() {
                       </div>
                       {!simulation && (
                         <p className="small-note">
-                          Cargá este tema manualmente desde la playlist exportada en Mixxx.
+                          {native && canPrepare
+                            ? 'La carga confirma el archivo y su pausa; el tempo y el CUE se preparan manualmente en Mixxx. El modo seguro sigue exigiendo CUE para una preparación completa.'
+                            : 'Cargá este tema manualmente desde la playlist exportada en Mixxx.'}
                         </p>
                       )}
                     </>
@@ -894,7 +947,7 @@ function App() {
                   <Unplug size={22} />
                   <div>
                     <strong>Mixxx nativo · prototipo</strong>
-                    <span>Requiere variante aislada · identidad y comprobación, sin carga</span>
+                    <span>Variante aislada · identidad y carga según capacidades verificadas</span>
                   </div>
                   {native && <Check size={20} />}
                 </button>
@@ -920,7 +973,16 @@ function App() {
                             ? 'disponible con mapeo v2'
                             : 'requiere mapeo v2 y señal reciente'}
                       </li>
-                      <li>Carga automática: deshabilitada</li>
+                      <li>
+                        Carga automática:{' '}
+                        {native && canPrepare
+                          ? 'disponible solo en un deck vacío autorizado'
+                          : 'deshabilitada'}
+                      </li>
+                      <li>
+                        Tempo y CUE desde Copilot:{' '}
+                        {simulation ? 'simulados' : 'deshabilitados; preparación manual'}
+                      </li>
                     </ul>
                   )}
                 </div>
@@ -957,7 +1019,8 @@ function App() {
                     <p>
                       El puente nativo requiere compilar la variante de desarrollo con perfil
                       separado. Seguí docs/NATIVO.md. El Mixxx estable y la DDJ-200 conservan su
-                      configuración. La carga real continúa deshabilitada.
+                      configuración. La carga requiere una variante con transacción segura y
+                      autorización explícita para un deck vacío.
                     </p>
                   </div>
                 )}
@@ -986,11 +1049,12 @@ function App() {
                     <li>
                       <span>03</span>
                       <div>
-                        <strong>Cargá desde Mixxx y comprobá la identidad</strong>
+                        <strong>Confirmá la identidad y autorizá el destino vacío</strong>
                         <p>
-                          Importá tus MP3 en Copilot y cargalos manualmente en la variante. Podés
-                          autorizar una comprobación del otro deck detenido. Eso no carga ni prepara
-                          una canción.
+                          Importá tus MP3 en Copilot y cargá el primer tema manualmente en Mixxx. Si
+                          la variante permite carga, autorizá el deck vacío y usá Cargar siguiente.
+                          BPM y CUE permanecen manuales. La comprobación de archivo sigue siendo una
+                          acción separada que no carga música.
                         </p>
                       </div>
                     </li>
@@ -1147,7 +1211,9 @@ function App() {
               ? 'Motor local · simulación'
               : native
                 ? connected
-                  ? 'Puente nativo · observación'
+                  ? canPrepare
+                    ? 'Puente nativo · carga disponible'
+                    : 'Puente nativo · observación'
                   : 'Puente nativo · sin señal'
                 : connected
                   ? 'Mixxx · telemetría reciente'

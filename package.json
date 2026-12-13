@@ -16,6 +16,7 @@
     "test:desktop": "node scripts/desktop-smoke.mjs",
     "test:native": "node scripts/native-test.mjs",
     "test:native:live": "node scripts/native-live-smoke.mjs",
+    "test:native:load": "node scripts/native-load-live.mjs",
     "format": "prettier --write . --ignore-unknown",
     "format:check": "prettier --check . --ignore-unknown",
     "check": "npm test && npm run build",

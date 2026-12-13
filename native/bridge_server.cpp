@@ -9,7 +9,9 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <cmath>
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -38,10 +40,11 @@ const QRegularExpression kId(QStringLiteral("^[a-zA-Z0-9-]{1,64}$"));
 }
 
 CopilotBridgeServer::CopilotBridgeServer(QString directory, QString musicRoot,
-        QString provider, Snapshot snapshot, QObject* parent)
+        QString provider, Snapshot snapshot, QObject* parent, Loader loader)
         : QObject(parent), m_directory(std::move(directory)),
           m_musicRoot(QFileInfo(musicRoot).canonicalFilePath()),
-          m_provider(std::move(provider)), m_snapshot(std::move(snapshot)) {
+          m_provider(std::move(provider)), m_snapshot(std::move(snapshot)),
+          m_loader(std::move(loader)) {
     connect(&m_server, &QLocalServer::newConnection, this, [this] { accept(); });
     connect(&m_timer, &QTimer::timeout, this, [this] { tick(); });
 }
@@ -81,6 +84,7 @@ bool CopilotBridgeServer::start(QString* error) {
 
 CopilotBridgeServer::~CopilotBridgeServer() {
     m_timer.stop();
+    revokeLoad();
     if (m_client) { m_client->disconnect(this); m_client->abort(); }
     m_server.close();
     if (m_ownsEndpoint) QFile::remove(m_directory + "/token");
@@ -98,7 +102,10 @@ void CopilotBridgeServer::accept() {
         socket->setReadBufferSize(kFrameLimit + 1);
         connect(socket, &QLocalSocket::readyRead, this, [this, socket] { read(socket); });
         connect(socket, &QLocalSocket::disconnected, this, [this, socket] {
-            if (m_client == socket) { m_client.clear(); revoke(); m_session.clear(); m_seen.clear(); }
+            if (m_client == socket) {
+                m_client.clear(); revoke(); revokeLoad(); m_loadPending.clear();
+                m_session.clear(); m_seen.clear();
+            }
             socket->deleteLater();
         });
         QTimer::singleShot(3000, socket, [this, socket] { if (m_client != socket) socket->abort(); });
@@ -131,6 +138,14 @@ void CopilotBridgeServer::read(QLocalSocket* socket) {
 void CopilotBridgeServer::revoke() {
     m_authorizedDeck = 0; m_authorizedUntil = 0; m_authorizedRevisions = {};
 }
+bool CopilotBridgeServer::loadingSupported() const {
+    return m_provider == "mixxx-2.5.6" && m_loader.authorize &&
+            m_loader.authorizationValid && m_loader.start && m_loader.cancel;
+}
+void CopilotBridgeServer::revokeLoad() {
+    m_loadAuthorizedDeck = 0; m_loadAuthorizedUntil = 0; m_loadAuthorizedRevisions = {};
+    if (m_loader.cancel) m_loader.cancel();
+}
 bool CopilotBridgeServer::expected(const QJsonObject& payload, const QJsonArray& decks) const {
     return decks.size() == 2 && payload.value("revisions").isArray() &&
             payload.value("revisions").toArray() == revisions(decks) &&
@@ -141,10 +156,14 @@ void CopilotBridgeServer::tick() {
     if (now() - m_lastRequest > 3000 || now() < m_lastRequest) { m_client->abort(); return; }
     const auto decks = m_snapshot();
     if (m_authorizedDeck && (now() > m_authorizedUntil || revisions(decks) != m_authorizedRevisions)) revoke();
+    if (m_loadAuthorizedDeck && (now() > m_loadAuthorizedUntil ||
+            revisions(decks) != m_loadAuthorizedRevisions || !m_loader.authorizationValid())) revokeLoad();
     send(m_client, {{"type", "state"}, {"session", m_session},
             {"sequence", static_cast<double>(++m_sequence)}, {"sentAt", static_cast<double>(now())},
             {"decks", decks}, {"authorizedDeck", m_authorizedDeck},
-            {"authorizedUntil", static_cast<double>(m_authorizedUntil)}});
+            {"authorizedUntil", static_cast<double>(m_authorizedUntil)},
+            {"loadAuthorizedDeck", m_loadAuthorizedDeck},
+            {"loadAuthorizedUntil", static_cast<double>(m_loadAuthorizedUntil)}});
 }
 void CopilotBridgeServer::message(QLocalSocket* socket, const QJsonObject& request) {
     const auto id = request.value("id").toString();
@@ -154,10 +173,16 @@ void CopilotBridgeServer::message(QLocalSocket* socket, const QJsonObject& reque
                 request.value("type") != "hello" || request.value("protocol") != 1 ||
                 request.value("token").toString() != m_token) { socket->abort(); return; }
         m_client = socket; m_session = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        m_seen.clear(); m_sequence = 0; m_lastRequest = now(); revoke();
-        reply(socket, id, true, "HELLO", "Puente nativo: observación y comprobación; carga deshabilitada.",
-                {{"protocol", 1}, {"provider", m_provider}, {"build", "copilot-2.5.6-observer-1"},
-                 {"capabilities", QJsonObject{{"trackIdentity", true}, {"loadByPath", false}, {"tempo", false}, {"cue", false}, {"preflight", true}}}});
+        m_seen.clear(); m_sequence = 0; m_lastRequest = now(); revoke(); revokeLoad();
+        const bool load = loadingSupported();
+        reply(socket, id, true, "HELLO", load
+                ? "Mixxx experimental: carga verificada solo sobre deck vacío autorizado; BPM/CUE manuales."
+                : "Puente nativo: observación y comprobación; carga deshabilitada.",
+                {{"protocol", 1}, {"provider", m_provider},
+                 {"build", load ? "copilot-2.5.6-empty-load-1" : "copilot-2.5.6-observer-1"},
+                 {"capabilities", QJsonObject{{"trackIdentity", true}, {"loadByPath", load},
+                     {"transaction", load ? QJsonValue("empty-deck-load-v1") : QJsonValue()},
+                     {"tempo", false}, {"cue", false}, {"preflight", true}}}});
         tick(); return;
     }
     if (!exactKeys(request, {"id", "type", "session", "command", "payload"}) ||
@@ -172,7 +197,11 @@ void CopilotBridgeServer::message(QLocalSocket* socket, const QJsonObject& reque
     const auto payload = request.value("payload").toObject();
     if (command == "ping" && payload.isEmpty()) { reply(socket, id, true, "PONG", "Conexión vigente."); return; }
     if ((command == "cancel" || command == "reserve") && payload.isEmpty()) {
-        revoke(); reply(socket, id, true, "CANCELLED", "Autorización descartada. Ninguna carga en cola."); tick(); return;
+        revoke(); revokeLoad(); reply(socket, id, true, "CANCELLED",
+                "Permisos revocados y carga pendiente cancelada. Un archivo ya cargado permanece bajo control del DJ."); tick(); return;
+    }
+    if ((command == "authorizeLoad" || command == "load") && loadingSupported()) {
+        loadMessage(socket, id, command, payload); return;
     }
     if (command == "prepare" || command == "load" || command == "tempo" || command == "cue") {
         reply(socket, id, false, "ATOMIC_LOAD_UNAVAILABLE",
@@ -180,6 +209,10 @@ void CopilotBridgeServer::message(QLocalSocket* socket, const QJsonObject& reque
     }
     const auto decks = m_snapshot();
     if (command == "authorize") {
+        if (!m_loadPending.isEmpty()) {
+            reply(socket, id, false, "DECK_BUSY", "Hay una carga en curso."); return;
+        }
+        revokeLoad();
         if (!exactKeys(payload, {"deckId", "revisions", "replace"}) || !expected(payload, decks) ||
                 !payload.value("replace").isBool() || (payload.value("deckId") != 1 && payload.value("deckId") != 2)) {
             reply(socket, id, false, "CONFLICT", "Datos de autorización inválidos o decks cambiados."); return;
@@ -220,4 +253,113 @@ void CopilotBridgeServer::message(QLocalSocket* socket, const QJsonObject& reque
         tick(); return;
     }
     reply(socket, id, false, "UNKNOWN_COMMAND", "Comando no admitido.");
+}
+
+void CopilotBridgeServer::loadMessage(QLocalSocket* socket, const QString& id,
+        const QString& command, const QJsonObject& payload) {
+    if (!m_loadPending.isEmpty()) {
+        reply(socket, id, false, "DECK_BUSY", "Ya existe una carga en curso."); return;
+    }
+    const auto decks = m_snapshot();
+    if (!exactKeys(payload, command == "authorizeLoad"
+                    ? QStringList{"deckId", "revisions"}
+                    : QStringList{"deckId", "revisions", "path", "hash"}) ||
+            !expected(payload, decks) ||
+            (payload.value("deckId") != 1 && payload.value("deckId") != 2)) {
+        revokeLoad(); reply(socket, id, false, "STATE_CHANGED", "La revisión de los decks cambió."); return;
+    }
+    const int target = payload.value("deckId").toInt();
+    const auto targetDeck = decks[target - 1].toObject();
+    const auto sourceDeck = decks[2 - target].toObject();
+    if (targetDeck.value("loaded").toBool() || targetDeck.value("playing").toBool() ||
+            targetDeck.value("loading").toBool() || !sourceDeck.value("playing").toBool() ||
+            sourceDeck.value("loading").toBool()) {
+        revokeLoad(); reply(socket, id, false, "DECK_BUSY",
+                "Se necesita un deck reproduciendo y otro realmente vacío; una pausa no libera el destino."); return;
+    }
+    if (command == "authorizeLoad") {
+        revoke(); revokeLoad();
+        QString error;
+        if (!m_loader.authorize(target, &error)) {
+            reply(socket, id, false, "DECK_BUSY", error); return;
+        }
+        m_loadAuthorizedDeck = target;
+        m_loadAuthorizedUntil = now() + 10000;
+        m_loadAuthorizedRevisions = revisions(decks);
+        reply(socket, id, true, "AUTHORIZED_LOAD",
+                "Deck vacío autorizado por 10 s para una sola carga verificada. BPM/CUE manuales.");
+        tick(); return;
+    }
+    if (target != m_loadAuthorizedDeck || now() > m_loadAuthorizedUntil ||
+            revisions(decks) != m_loadAuthorizedRevisions || !m_loader.authorizationValid()) {
+        revokeLoad(); reply(socket, id, false, "STATE_CHANGED", "Falta autorización de carga vigente."); return;
+    }
+    // Consume before validating bytes, including failing requests. This is not
+    // revokeLoad(): the engine authorization must survive into its one commit.
+    m_loadAuthorizedDeck = 0; m_loadAuthorizedUntil = 0; m_loadAuthorizedRevisions = {};
+    const auto path = payload.value("path").toString();
+    const auto hash = payload.value("hash").toString();
+    const QFileInfo file(path);
+    if (path.isEmpty() || path.size() > 4096 || path.contains(QChar(0)) ||
+            !file.isAbsolute() || file.canonicalFilePath() != path || !file.isFile() ||
+            !file.isReadable() || file.suffix().compare("mp3", Qt::CaseInsensitive) != 0 ||
+            !path.startsWith(m_musicRoot + "/")) {
+        revokeLoad(); reply(socket, id, false, "FILE_NOT_FOUND",
+                "Se requiere un MP3 canónico y legible dentro de la raíz autorizada."); return;
+    }
+    if (!QRegularExpression(QStringLiteral("^[0-9a-f]{64}$")).match(hash).hasMatch()) {
+        revokeLoad(); reply(socket, id, false, "FILE_CHANGED", "Falta el hash del archivo importado."); return;
+    }
+    m_loadPending = id;
+    send(socket, {{"type", "operation"}, {"session", m_session}, {"id", id},
+            {"state", "PREPARING"}, {"message", "Verificando una copia inmutable del MP3 antes de cargar."}});
+    const QPointer<CopilotBridgeServer> guard(this);
+    const QPointer<QLocalSocket> client(socket);
+    const auto session = m_session;
+    m_loader.start(id, target, path, hash,
+            [guard, client, session, id] {
+        // Recheck synchronously at the engine's final validation, even if Qt's
+        // heartbeat/disconnect event has not yet been dispatched on the GUI.
+        if (!guard || !client || guard->m_client != client || guard->m_session != session ||
+                guard->m_loadPending != id || client->state() != QLocalSocket::ConnectedState)
+            return false;
+        const auto age = now() - guard->m_lastRequest;
+        if (age < 0 || age > 3000) return false;
+        struct pollfd descriptor{static_cast<int>(client->socketDescriptor()), POLLIN | POLLRDHUP, 0};
+        if (::poll(&descriptor, 1, 0) < 0 ||
+                (descriptor.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))) return false;
+        char byte;
+        const auto peek = ::recv(client->socketDescriptor(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        return peek > 0 || (peek < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    },
+            [guard, client, session, id](QString state) {
+        if (!guard || !client || guard->m_client != client || guard->m_session != session ||
+                guard->m_loadPending != id || state != "LOADING") return;
+        guard->send(client, {{"type", "operation"}, {"session", session}, {"id", id},
+                {"state", state}, {"message", "MP3 verificado; comprobando el commit condicional del deck vacío."}});
+    },
+            [guard, client, session, id, target, path, hash](QString code, QString detail) {
+        // Completion is delivered on the GUI thread. A former session can never
+        // acknowledge a new connection, nor resurrect an old operation.
+        if (!guard || !client || guard->m_client != client || guard->m_session != session ||
+                guard->m_loadPending != id) return;
+        guard->m_loadPending.clear();
+        auto decks = guard->m_snapshot();
+        const auto deck = decks[target - 1].toObject();
+        if (code == "LOADED" && (!deck.value("loaded").toBool() ||
+                deck.value("loading").toBool() || deck.value("playing").toBool() ||
+                deck.value("path") != path)) {
+            code = "STATE_CHANGED";
+            detail = "El DJ intervino después de cargar. No se confirmó preparación ni se alteró su acción.";
+        }
+        if (code == "LOADED") {
+            guard->reply(client, id, true, code, detail,
+                    {{"operationId", id}, {"deckId", target}, {"path", path}, {"hash", hash},
+                     {"loaded", true}, {"prepared", false}, {"playing", false}, {"state", "LOADED"},
+                     {"manualSteps", QJsonArray{"tempo", "cue"}}});
+        } else {
+            guard->reply(client, id, false, code, detail);
+        }
+        guard->tick();
+    });
 }

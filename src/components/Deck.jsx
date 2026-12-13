@@ -2,7 +2,17 @@ import React from 'react';
 import { Disc3, LockKeyhole, UnlockKeyhole, RotateCcw, Pause, Play } from 'lucide-react';
 import { time, bpm } from '../format.js';
 
-export default function Deck({ deck, simulation, native, connected, send, onAssociate, recorded }) {
+export default function Deck({
+  deck,
+  simulation,
+  native,
+  canLoad,
+  pending,
+  connected,
+  send,
+  onAssociate,
+  recorded,
+}) {
   const position = deck.duration
     ? Math.max(0, Math.min(100, (deck.positionSeconds / deck.duration) * 100))
     : 0;
@@ -10,7 +20,7 @@ export default function Deck({ deck, simulation, native, connected, send, onAsso
     deck.duration && deck.tempoRatio
       ? (deck.duration - deck.positionSeconds) / deck.tempoRatio
       : null;
-  const ready = deck.loaded && !deck.playing && deck.owner === 'copilot';
+  const ready = simulation && deck.loaded && !deck.playing && deck.owner === 'copilot';
   return (
     <article
       className={`deck card ${deck.playing && connected ? 'playing' : ''} ${ready ? 'ready' : ''}`}
@@ -106,29 +116,53 @@ export default function Deck({ deck, simulation, native, connected, send, onAsso
             <div className="native-deck-state">
               <span>
                 {deck.loading
-                  ? 'Carga manual en curso'
-                  : deck.nativeAuthorized
-                    ? 'Autorizado para comprobar · 10 s'
-                    : 'Reservado · control manual'}
+                  ? 'Mixxx está cargando un archivo'
+                  : deck.nativeLoadAuthorized
+                    ? 'Autorizado para una carga · 10 s'
+                    : deck.nativeAuthorized
+                      ? 'Autorizado para comprobar · 10 s'
+                      : 'Reservado · control manual'}
               </span>
               {deck.identity?.status === 'confirmed' && !deck.identity.libraryLinked && (
                 <p>Archivo identificado; sin coincidencia verificada en tu biblioteca importada.</p>
               )}
+              {canLoad && (
+                <>
+                  <button
+                    className="button small"
+                    disabled={
+                      !connected ||
+                      pending ||
+                      deck.loaded ||
+                      deck.playing ||
+                      deck.loading ||
+                      deck.nativeLoadAuthorized
+                    }
+                    onClick={() => send('native.authorizeLoad', { deckId: deck.id })}
+                  >
+                    Autorizar una carga en Deck {deck.id}
+                  </button>
+                  <small>
+                    Solo vacío: expulsá manualmente cualquier canción antes de autorizar. No se
+                    iniciará reproducción.
+                  </small>
+                </>
+              )}
               <button
                 className="button small"
-                disabled={!connected || deck.playing || deck.loading}
+                disabled={!connected || pending || deck.playing || deck.loading}
                 onClick={() =>
                   send('native.authorize', { deckId: deck.id, replace: Boolean(deck.loaded) })
                 }
               >
                 {deck.loaded ? 'Autorizar comprobación del deck ocupado' : 'Autorizar comprobación'}
               </button>
-              {deck.nativeAuthorized && (
+              {(deck.nativeAuthorized || deck.nativeLoadAuthorized) && (
                 <button className="text-button" onClick={() => send('native.reserve')}>
                   Reservar de nuevo
                 </button>
               )}
-              <small>Este permiso solo permite comprobar: la carga sigue bloqueada.</small>
+              <small>El permiso de comprobación no autoriza una carga.</small>
             </div>
           )}
         </div>

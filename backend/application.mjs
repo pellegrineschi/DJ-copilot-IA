@@ -107,6 +107,7 @@ export class CopilotApplication extends EventEmitter {
       connection: this.adapter.snapshot(),
       engine: {
         auto: this.engine.auto,
+        autoScope: this.engine.autoScope,
         safeMode: this.engine.safeMode,
         pending: this.engine.pending,
         maxTempoPercent: this.engine.maxTempoPercent,
@@ -174,7 +175,7 @@ export class CopilotApplication extends EventEmitter {
         this.log(
           'info',
           payload.mode === 'native'
-            ? 'Puente nativo seleccionado. Carga automática bloqueada; observación y comprobación.'
+            ? 'Puente nativo seleccionado. Las capacidades se habilitan según la variante conectada; BPM y CUE permanecen manuales.'
             : payload.mode === 'midi'
               ? 'Monitor MIDI seleccionado. No envía comandos a Mixxx.'
               : 'Simulador seleccionado. No reproduce audio.',
@@ -186,12 +187,18 @@ export class CopilotApplication extends EventEmitter {
         this.log('info', 'Preparación cancelada. Automatización desactivada.');
         break;
       case 'native.authorize':
+      case 'native.authorizeLoad':
       case 'native.reserve':
       case 'native.inspect': {
         if (this.adapter.snapshot().mode !== 'native')
           throw new Error('Esta acción necesita el puente nativo.');
         if (action === 'native.authorize')
           await this.adapter.authorize(payload.deckId, payload.replace);
+        if (action === 'native.authorizeLoad') {
+          if (this.engine.pending)
+            throw new Error('Esperá o cancelá la carga en curso antes de autorizar otra.');
+          await this.adapter.authorizeLoad(payload.deckId);
+        }
         if (action === 'native.reserve') await this.adapter.reserve();
         if (action === 'native.inspect') {
           const track =
@@ -206,7 +213,7 @@ export class CopilotApplication extends EventEmitter {
         break;
       }
       case 'auto':
-        this.engine.setAuto(payload.enabled);
+        this.engine.setAuto(payload.enabled, payload.scope);
         void this.engine.tick();
         break;
       case 'safeMode': {
@@ -232,6 +239,10 @@ export class CopilotApplication extends EventEmitter {
       }
       case 'prepare':
         return this.engine.prepare();
+      case 'native.loadNext':
+        if (this.adapter.snapshot().mode !== 'native')
+          throw new Error('Esta acción necesita el puente nativo.');
+        return this.engine.prepare({ loadOnly: true });
       case 'skip':
         this.engine.skip();
         break;

@@ -14,7 +14,7 @@ for (const name of await readdir('/proc')) {
   } catch {
     continue;
   }
-  if (/\/mixxx(?: \(deleted\))?$/.test(executable))
+  if (/\/mixxx(?:[-_.][a-zA-Z0-9_.-]+)?(?: \(deleted\))?$/.test(executable))
     throw new Error(
       'Ya hay un Mixxx abierto. Cerralo manualmente antes de iniciar la variante aislada; no se detendrá ningún proceso automáticamente.',
     );
@@ -33,7 +33,9 @@ console.log('Perfil de desarrollo:', profile);
 console.log('Sesión IPC privada:', directory);
 console.log(`En otra terminal del proyecto: DJ_COPILOT_NATIVE_DIR=${directory} npm start`);
 console.log(
-  'Cerrá Mixxx estable antes de abrir esta variante para evitar competir por audio/controladores. Carga automática deshabilitada.',
+  process.env.DJ_COPILOT_ENABLE_EMPTY_LOAD === '1'
+    ? 'Carga experimental solicitada: requiere motor compatible, deck vacío y autorización de un uso. BPM y CUE manuales; PLAY siempre del DJ.'
+    : 'Modo de observación. Carga automática deshabilitada; PLAY y mezcla permanecen bajo control del DJ.',
 );
 const child = spawn(binary, ['--settings-path', profile, '--resource-path', resources], {
   stdio: 'inherit',

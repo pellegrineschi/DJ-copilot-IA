@@ -2,9 +2,9 @@
 
 Aplicación de escritorio para Ubuntu con Electron, React, Vite, Node.js y SQLite. Prepara una biblioteca y permite ensayar la selección del próximo tema mientras vos decidís cuándo mezclar.
 
-**Etapa 3.1 · Mixxx experimental compilado y conectado:** se compiló y enlazó Mixxx 2.5.6 completo en un checkout separado, con interfaz, motor y puente nativo. El ejecutable real se abrió con perfil propio y Copilot de producción se conectó por socket Unix autenticado. Se verificaron 120 actualizaciones durante 30 segundos, dos decks vacíos, rechazo de escrituras y reconexión con sesión nueva. **Identidad de canciones, reproducción y DDJ-200 en modo nativo siguen pendientes de prueba física.**
+**Etapa 3.1 validada:** Mixxx 2.5.6 se compiló completo y se conectó a Copilot por socket Unix autenticado, con binario y perfil separados. Después de la comprobación técnica de transporte, el usuario confirmó físicamente la conexión nativa, reconocimiento de canciones en ambos decks, cambios de canción, DDJ-200 y recuperación. El simulador, biblioteca, playlists y MIDI v2 se conservan.
 
-**La carga por ruta y preparación automática real continúan deshabilitadas.** La ruta interna de carga de Mixxx requiere cambios adicionales para evitar carreras con PLAY y resets de EQ/ganancia. No se presenta una comprobación como carga o preparación. Ver [investigación, instalación aislada, pruebas y recuperación](docs/NATIVO.md).
+**Etapa 3.2A/B · dos cargas reales comprobadas desde Copilot hasta Mixxx:** la UI cargó Orgullosa en Deck 2 y, después de la transición y expulsión manuales, la automatización eligió 18 Kilates y lo cargó en Deck 1 con un permiso nuevo. Mixxx confirmó rutas y SHA-256 exactos, destinos pausados y continuidad del estado del origen durante 15 segundos por carga. La variante completa está compilada; pasaron 27 pruebas específicas del motor, 90 de regresión de Mixxx, 85 de Node y 12 de transporte nativo. La carga requiere `DJ_COPILOT_ENABLE_EMPTY_LOAD=1`, destino vacío y autorización explícita de un uso durante 10 segundos. El resultado es **LOADED: archivo cargado, BPM y CUE manuales**. No se anuncia `READY`, no se pulsa PLAY ni se ejecuta mezcla automática. El usuario confirmó continuidad audible en ambas cargas y que 18 Kilates quedó pausado. También pasaron comprobaciones negativas contra el IPC real. Queda pendiente la matriz completa de controles/concurrencia y estabilidad física prolongada. Ver [VALIDACION.md](docs/VALIDACION.md).
 
 El usuario confirmó físicamente **MIDI v2**, asociación manual, invalidación al cambiar de canción, desconexión/reconexión y coexistencia con la DDJ-200. Se conserva esa integración y el simulador de preparación sin audio. La asociación manual sigue disponible en modo MIDI.
 
@@ -52,7 +52,7 @@ La demo usa los nombres solicitados, pero **BPM, duración y CUE son fixtures fi
 - En **Biblioteca**, buscá por artista, título, BPM o género. Marcá favoritos y usá `+` para agregar canciones a la playlist activa.
 - **Editar** permite guardar BPM verificados y un CUE en segundos dentro de la duración del tema. Un campo vacío significa desconocido; `0` es un CUE explícito al inicio. Los CUE y cambios se guardan solo en la base del copiloto, no en Mixxx ni en etiquetas MP3.
 - En simulación, **Deck…** permite cargar una canción manualmente. Queda reservada para vos. **Play demo** representa reproducción sin audio. Para usar el otro deck, **Vaciar** lo libera; el candado permite reservarlo durante una preparación manual.
-- El **modo seguro** exige un CUE. Desactivarlo permite comenzar al inicio del archivo sin afirmar que existe un CUE musical. Las protecciones de decks activos y reservados permanecen siempre encendidas.
+- El **modo seguro** exige un CUE para la preparación completa del simulador. La acción nativa **Cargar siguiente** tiene un alcance explícito de solo carga: no exige ni posiciona un CUE y deja la preparación pendiente. Las protecciones de decks activos y ocupados permanecen encendidas.
 - El tempo se ajusta en simulación solo si ambos BPM son conocidos y el cambio entra en el límite (±4 % inicial, configurable de 1 a 8 %). Si no, se conserva el original y se informa. BPM compatibles no garantizan fraseo, armonía ni una transición correcta.
 - La playlist se puede reordenar, cambiar y exportar como M3U8 UTF-8. Se excluyen los temas ya reproducidos de las recomendaciones. Cambiar canciones, CUE, orden o playlist desactiva la automatización para revisar el nuevo recorrido.
 - **Preparar set** calcula cantidad de temas. A 120 s por canción y 14 s de solapamiento, 4 horas requieren aproximadamente 136 temas. El orden del MVP es manual; no se inventa energía ni afinidad musical.
@@ -60,22 +60,25 @@ La demo usa los nombres solicitados, pero **BPM, duración y CUE son fixtures fi
 
 ## Alcance y límites
 
-| Función                                     | Simulación                 | Mixxx MIDI v2                      | Prototipo nativo                                       |
-| ------------------------------------------- | -------------------------- | ---------------------------------- | ------------------------------------------------------ |
-| BPM, posición, duración, reproducción y CUE | Datos de prueba/biblioteca | Telemetría validada por el usuario | Transporte real probado; valores con música pendientes |
-| Título, artista e identidad                 | Biblioteca/demo            | Asociación manual                  | Señal nativa y ruta; confirmación con MP3 pendiente    |
-| Descartar identidad al cambiar carga        | Sí                         | Generación por deck                | Señales nativas y revisión                             |
-| Carga por ruta y preparación automática     | Simulada y protegida       | Deshabilitadas                     | Deshabilitadas                                         |
-| Ajuste de tempo y CUE                       | Simulado                   | Sin escrituras                     | Sin escrituras                                         |
-| Autorizar y comprobar archivo/deck          | No aplica                  | No aplica                          | Permiso por 10 s; nunca carga                          |
-| Mezcla, faders, EQ y efectos automáticos    | Nunca                      | Nunca                              | Nunca                                                  |
-| Biblioteca, playlist, favoritos, M3U        | Sí                         | Sí                                 | Sí                                                     |
+| Función                                     | Simulación                 | Mixxx MIDI v2                      | Prototipo nativo                                          |
+| ------------------------------------------- | -------------------------- | ---------------------------------- | --------------------------------------------------------- |
+| BPM, posición, duración, reproducción y CUE | Datos de prueba/biblioteca | Telemetría validada por el usuario | Lectura de Mixxx; 3.1 validada por el usuario             |
+| Título, artista e identidad                 | Biblioteca/demo            | Asociación manual                  | Identidad nativa confirmada por señales y ruta            |
+| Descartar identidad al cambiar carga        | Sí                         | Generación por deck                | Señales nativas y revisión                                |
+| Carga por ruta                              | Simulada y protegida       | Deshabilitada                      | 3.2A experimental; solo destino vacío y permiso de un uso |
+| Automatización de playlist                  | Preparación simulada       | Deshabilitada                      | Solo carga; requiere nueva autorización en cada ciclo     |
+| Ajuste de tempo y CUE                       | Simulado                   | Sin escrituras                     | Sin escrituras; preparación manual pendiente              |
+| Comprobar archivo/deck sin cargar           | No aplica                  | No aplica                          | Permiso de comprobación separado por 10 s                 |
+| Mezcla, faders, EQ y efectos automáticos    | Nunca                      | Nunca                              | Nunca                                                     |
+| Biblioteca, playlist, favoritos, M3U        | Sí                         | Sí                                 | Sí                                                        |
 
 ## Prototipo nativo
 
-El Mixxx estable no contiene el puente. En esta máquina el ejecutable experimental ya está en `~/src/mixxx-copilot-2.5.6/build-copilot/mixxx`, fijado al commit oficial `3ebac449e7e5fe2a0186596657696e87ce8b0e56`. Se abre con el wrapper de dependencias locales y `scripts/native-launch.mjs`, después de cerrar Mixxx habitual cuando sea seguro. El lanzador imprime el directorio IPC nuevo; Copilot debe usarlo y seleccionar **Conexión → Mixxx nativo · prototipo**. La app informa **Mixxx experimental 2.5.6**. Ver [comandos de ejecución y recuperación](docs/COMPILACION-NATIVA.md) y [pruebas físicas con los tres temas/DDJ-200](docs/DDJ200-NATIVO.md).
+El Mixxx estable no contiene el puente. El checkout experimental está en `~/src/mixxx-copilot-2.5.6`, fijado al commit oficial `3ebac449e7e5fe2a0186596657696e87ce8b0e56`. En esta máquina ya se aplicó el parche 3.2 y se recompilaron los targets completos `mixxx` y `mixxx-test`; el binario anterior se conserva como `build-copilot/mixxx-stage-3.1`. En otra instalación de 3.1, actualizar únicamente Copilot no agrega la nueva transacción: también hay que aplicar el parche y recompilar Mixxx. El preparador acepta el checkout limpio, la versión 3.1 exacta o una aplicación idéntica del nuevo parche; rechaza otros cambios y conserva respaldos. Ver [preparación y ejecución](docs/NATIVO.md) y [receta de compilación](docs/COMPILACION-NATIVA.md).
 
-La carga automática de Orgullosa y después 18 Kilates, el ajuste de BPM y el posicionamiento de CUE pertenecen a **etapa 3.2**. Esta entrega conserva su bloqueo. No se incorporó OpenAI ni voz.
+El lanzador usa perfil propio, recursos del checkout y un directorio IPC privado nuevo. Después de cerrar Mixxx habitual cuando sea seguro, abrí la variante y Copilot con el directorio impreso; seleccioná **Conexión → Mixxx nativo · prototipo**. La carga solo se habilita si el servidor anuncia `copilot-2.5.6-empty-load-1` y `empty-deck-load-v1`, además de la activación por entorno. El build de observación y los fixtures no habilitan carga.
+
+En 3.2A, importá los MP3 reales y ordená la playlist. Con un tema identificado reproduciendo y el otro deck vacío, desactivá SYNC y Auto DJ, pulsá **Autorizar una carga en Deck N** y después **Cargar siguiente**. También podés activar **Carga automática de playlist** para que use ese mismo permiso. Cada ciclo exige expulsar manualmente el tema anterior y autorizar de nuevo; pausar no libera un deck. El MP3 debe estar bajo la raíz musical autorizada, medir hasta 64 MiB y coincidir con el SHA-256 importado. **Archivo cargado · preparación manual pendiente** indica que todavía tenés que comprobar BPM/CUE y decidir cuándo reproducir y mezclar. Ver [pruebas con los tres temas/DDJ-200](docs/ETAPA-3.2.md). No se incorporó OpenAI ni voz.
 
 ## Asociar tus canciones en Mixxx
 
@@ -90,7 +93,7 @@ El archivo se vuelve a leer y se compara con el SHA-256 de la importación antes
 
 La app no observa con certeza que el DJ esté preparando manualmente un deck real; por eso el monitor no usa «pausado» como autorización de carga. No lee ni modifica la base de Mixxx, no opera su GUI, no cambia su selección de biblioteca ni reescribe el mapeo de la DDJ-200.
 
-Quedan para etapas posteriores: carga real con identidad y confirmación robustas, selección por energía/género, temas obligatorios/de reserva, análisis de beatgrid, recomendaciones de loops/efectos, IA optativa y voz con salida de audio independiente. Los límites actuales y la ruta para resolverlos están en [investigación de integración](docs/MIXXX.md).
+Quedan pendientes la matriz completa de controles/concurrencia y estabilidad física prolongada de las cargas 3.2, el ajuste nativo seguro de BPM y CUE, selección por energía/género, temas obligatorios/de reserva, análisis de beatgrid, recomendaciones de loops/efectos, IA optativa y voz con salida de audio independiente. Los límites actuales están en [integración nativa](docs/NATIVO.md).
 
 ## Datos y privacidad
 
@@ -114,9 +117,10 @@ npm run build            # compilación de producción
 npm run test:desktop     # abre Electron con datos temporales; genera capturas
 npm run test:native      # opcional: compila C++ y prueba IPC; requiere Qt6 dev/g++
 npm run test:native:live -- /tmp/dj-native-XXXXXX 30 # exige Mixxx experimental ya abierto
+npm run test:native:load -- /tmp/dj-native-XXXXXX /ruta/tema.mp3 15 # carga real optativa 3.2A
 ```
 
-La prueba de escritorio usa una carpeta temporal, un MP3 sintético, controles de Mixxx simulados y diálogos controlados. Ejecuta el mapeo v2 y el decodificador de producción, sin crear otro puerto ALSA, importar tu música ni instalar mapeos. No demuestra integración física. `test:native` usa un servidor fixture; `test:native:live` exige el Mixxx real y abre Electron de producción. Usá el directorio vigente y seguí [PRUEBAS.md](docs/PRUEBAS.md), incluido el wrapper para headers locales. Capturas y logs quedan en `artifacts/`, fuera de Git.
+La prueba de escritorio usa una carpeta temporal, un MP3 sintético, controles de Mixxx simulados y diálogos controlados. Ejecuta el mapeo v2 y el decodificador de producción, sin crear otro puerto ALSA, importar tu música ni instalar mapeos. No demuestra integración física. `test:native` usa un servidor fixture; `test:native:live` exige el Mixxx real y abre Electron de producción. `test:native:load` sí solicita una carga real: requiere la variante 3.2A, un deck ya reproduciendo por acción del usuario, otro vacío y Copilot cerrado temporalmente para liberar el cliente IPC. No pulsa PLAY ni verifica el audio o la DDJ-200. Usá el directorio vigente y seguí [PRUEBAS.md](docs/PRUEBAS.md), incluido el wrapper para headers locales. Capturas y logs quedan en `artifacts/`, fuera de Git.
 
 ```text
 src/                    Interfaz React y estilos locales
@@ -125,8 +129,8 @@ backend/                SQLite, importador de MP3 y coordinación de comandos
 core/                   Motor de preparación y recomendaciones locales
 adapters/simulator.mjs  Simulador bajo el mismo contrato de adaptador
 adapters/midi/          Decodificador SysEx, monitor y receptor ALSA
-adapters/native/        Cliente autenticado, validación y comprobación sin carga
-native/                 Servidor C++, enlace Mixxx y prueba de socket real
+adapters/native/        Cliente autenticado, comprobación y carga parcial negociada
+native/                 Servidor C++, transacción Mixxx, parche y pruebas de contrato
 mixxx/                  Mapeo independiente XML + JavaScript de solo lectura
 extensions/             Contratos y límites para IA/voz futuras
 tests/                  Seguridad, biblioteca, persistencia y protocolo

@@ -1944,3 +1944,17 @@ td:first-child {
     transition: none !important;
   }
 }
+
+.native-operation {
+  padding: 20px;
+  margin-bottom: 20px;
+}
+.native-operation h3 {
+  margin: 8px 0;
+}
+.native-operation p {
+  margin: 8px 0;
+}
+.native-operation small {
+  color: var(--muted);
+}
